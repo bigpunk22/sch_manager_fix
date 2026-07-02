@@ -1,0 +1,6 @@
+{
+  "name": "Melora",
+  "description": "Melora is a modular, scalable React + TypeScript SaaS School Management System. It features a robust multi-tenant app-shell, dynamic control plane nodes, audit frameworks, and custom billing lifecycle monitors.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

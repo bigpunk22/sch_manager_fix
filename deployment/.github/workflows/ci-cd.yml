@@ -1,0 +1,140 @@
+# @license
+# SPDX-License-Identifier: Apache-2.0
+
+# -----------------------------------------------------------------------------
+# HIGH-AVAILABILITY CLUSTER CI/CD PIPELINE (GitHub Actions)
+# -----------------------------------------------------------------------------
+name: Hardened SaaS Production Deploy CI/CD
+
+on:
+  push:
+    branches:
+      - main
+      - release/*
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write # Vault / AWS OpenID Connect (OIDC) identity validation
+
+jobs:
+  # ===========================================================================
+  # SECTOR 1: CODE INTEGRITY SANITIZATION (TESTS / LINT / SECURITY VET)
+  # ===========================================================================
+  verify-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+
+      - name: Initialize Node.js Environment
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Resolve Project Dependencies
+        run: npm ci
+
+      - name: Enforce Code Linter Checks
+        run: npm run lint
+
+      - name: Execute Fast Validation Spec Tests
+        run: npm run test --if-present
+
+      - name: Scan Container Dependencies for CVE Vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          ignore-unfixed: true
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'HIGH,CRITICAL'
+
+  # ===========================================================================
+  # SECTOR 2: CONTAINER IMAGE ASSEMBLY & SECURE REGISTRY DISPATCH
+  # ===========================================================================
+  build-and-push-docker:
+    needs: verify-and-test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup QEMU for Multiprocessor architectures
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Docker Buildx Compiler
+        uses: docker/setup-buildx-action@v3
+
+      - name: Authenticate in Google Cloud Platform (OIDC Token)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: 'projects/101424274371/locations/global/workloadIdentityPools/github-pool/providers/github-provider'
+          service_account: 'saas-pipeline-runner@school-management-system.iam.gserviceaccount.com'
+
+      - name: Configure Gcloud CLI & SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Authenticate Docker to Artifact Registry
+        run: gcloud auth configure-docker europe-west2-docker.pkg.dev --quiet
+
+      - name: Generate SemVer Release Tags for Cache Management
+        id: meta
+        run: |
+          SHA_SHORT=$(git rev-parse --short HEAD)
+          echo "tag_sha=europe-west2-docker.pkg.dev/school-management-system/saas-images/school-saas-prod:${SHA_SHORT}" >> $GITHUB_OUTPUT
+          echo "tag_latest=europe-west2-docker.pkg.dev/school-management-system/saas-images/school-saas-prod:latest" >> $GITHUB_OUTPUT
+
+      - name: Build and Push Multi-Stage Production Cache Containers
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./deployment/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.tag_sha }}
+            ${{ steps.meta.outputs.tag_latest }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ===========================================================================
+  # SECTOR 3: ROLLING ZERO-DOWNTIME DEPLOYMENT & INTEGRITY HEALTHCHECKS
+  # ===========================================================================
+  zero-downtime-deploy:
+    needs: build-and-push-docker
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Inject Rolling Update to Cloud Run Cluster
+        run: |
+          gcloud run deploy school-saas-production \
+            --image europe-west2-docker.pkg.dev/school-management-system/saas-images/school-saas-prod:latest \
+            --region europe-west2 \
+            --platform managed \
+            --allow-unauthenticated \
+            --set-env-vars NODE_ENV=production \
+            --service-account=saas-api-runtime-engine@school-management-system.iam.gserviceaccount.com \
+            --update-secrets=DATABASE_URL=DATABASE_URL_PROD:latest,JWT_SECRET=JWT_SECRET_PROD:latest,REDIS_URL=REDIS_URL_PROD:latest
+
+      - name: Post-Deployment Resiliency Verification (Synthetic Probe checks)
+        run: |
+          PROBE_URL="https://schoolsaas-panel.com/api/health"
+          echo "Initiating 5x dynamic request testing for endpoint: $PROBE_URL"
+          for i in {1..5}; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$PROBE_URL")
+            if [ "$STATUS" -eq 200 ]; then
+              echo "Probe check #$i: HEALTHY [HTTP 200 OK]"
+              exit 0
+            else
+              echo "Probe check #$i: WARNING: [HTTP $STATUS] RECEIVED. Retrying in 12s..."
+              sleep 12
+            fi
+          done
+          echo "Resiliency Pipeline Alert: Deployment probe checks failed. Rolling back transaction instantly..."
+          gcloud run services rollback school-saas-production --region europe-west2
+          exit 1

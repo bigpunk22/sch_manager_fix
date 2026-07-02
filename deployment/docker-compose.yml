@@ -1,0 +1,109 @@
+# @license
+# SPDX-License-Identifier: Apache-2.0
+
+version: '3.8'
+
+services:
+  # ===========================================================================
+  # 1. CENTRAL NGINX REVERSE PROXY (FRONT-WINDOW GATE)
+  # ===========================================================================
+  reverse-proxy:
+    image: nginx:stable-alpine
+    container_name: saas_nginx_gate
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro  # Absolute TLS Certificates mounting point
+      - frontend-static-assets:/var/www/html:ro
+    depends_on:
+      - app-api-cluster
+    restart: always
+    networks:
+      - saas_secure_network
+
+  # ===========================================================================
+  # 2. SAAS APP RUNTIME CLUSTER (SCALED NODE API ENDPOINTS)
+  # ===========================================================================
+  app-api-cluster:
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+    container_name: saas_api_node
+    environment:
+      - PORT=3000
+      - NODE_ENV=production
+      - DATABASE_URL=postgresql://saas_db_user:DBSecure2026_Hash!@school-postgres:5432/saas_school_db?schema=public
+      - REDIS_URL=redis://school-redis:6379/0
+      - JWT_SECRET=SystemClusterK256_AuthSecretKey@2026!
+      - ENCRYPTION_KEY=TenantPrismaIsolation256_Encryption!
+    depends_on:
+      school-postgres:
+        condition: service_healthy
+      school-redis:
+        condition: service_healthy
+    restart: always
+    expose:
+      - "3000"
+    networks:
+      - saas_secure_network
+
+  # ===========================================================================
+  # 3. DURABLE TENANT REGISTRY SYSTEM (POSTGRESQL WITH CUSTOM SCHEMAS)
+  # ===========================================================================
+  school-postgres:
+    image: postgres:16-alpine
+    container_name: saas_postgres_db
+    environment:
+      - POSTGRES_USER=saas_db_user
+      - POSTGRES_PASSWORD=DBSecure2026_Hash!
+      - POSTGRES_DB=saas_school_db
+    volumes:
+      - postgresql-durable-data:/var/lib/postgresql/data
+      - ../src/modules/super-admin/backend-architecture/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U saas_db_user -d saas_school_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: always
+    networks:
+      - saas_secure_network
+
+  # ===========================================================================
+  # 4. HIGH-PERFORMANCE REDIS CACHE (TENANT SESSION & INDEX MAPS)
+  # ===========================================================================
+  school-redis:
+    image: redis:7-alpine
+    container_name: saas_redis_cache
+    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru --requirepass RedisSecureK2026_Pass!
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-durable-cache:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "RedisSecureK2026_Pass!", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: always
+    networks:
+      - saas_secure_network
+
+# =============================================================================
+# VOLUMES & ENVELOPE CONFIGURATIONS
+# =============================================================================
+volumes:
+  postgresql-durable-data:
+    driver: local
+  redis-durable-cache:
+    driver: local
+  frontend-static-assets:
+    driver: local
+
+networks:
+  saas_secure_network:
+    driver: bridge
